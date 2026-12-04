@@ -60,7 +60,7 @@ async def async_setup_entry(
         # A failed or cancelled setup must release the controller's WS slot.
         await zont_ws_api.close()
         raise
-    await zont_ws_api.start()
+    await zont_ws_api.start(coordinator.on_disconnect, coordinator.request_states)
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN].setdefault(ENTRIES, {})
@@ -119,6 +119,7 @@ class ZontCoordinator(DataUpdateCoordinator):
         self.zont_info: ZontDeviceInfo = ZontDeviceInfo()
         self.ids_for_update = []
         self.sys_for_update = []
+        self.stale_ids = set()
         self.data = {WS_KEY_SERVICE_CMD_RESPONSE: {},}
 
     async def _on_ws_message(self, message):
@@ -127,6 +128,7 @@ class ZontCoordinator(DataUpdateCoordinator):
         if WS_KEY_CMD_RESPONSE in message:
             return
         if WS_KEY_ID in message:
+            self.stale_ids.discard(message[WS_KEY_ID])
             self.data.update({message[WS_KEY_ID]: message})
         elif WS_KEY_SERVICE_CMD_RESPONSE in message:
             key, value = message[
@@ -183,6 +185,16 @@ class ZontCoordinator(DataUpdateCoordinator):
         self.zont_ws_api.add_listener(self._on_ws_message)
         _LOGGER.info('Controller initialized successfully (name: %s)', self.zont_ws_api.name)
 
+    def on_disconnect(self):
+        self.stale_ids.update(self.ids_for_update)
+        self.async_update_listeners()
+
+    async def request_states(self):
+        for control_id in dict.fromkeys(self.ids_for_update):
+            await self.zont_ws_api.get_state(control_id)
+        for sys_command in dict.fromkeys(self.sys_for_update):
+            await self.zont_ws_api.send_system_command(sys_command)
+
     async def _async_update_data(self):
         """Fetch the latest data from the source."""
         _LOGGER.info(f'Start polling the controller.')
@@ -197,10 +209,7 @@ class ZontCoordinator(DataUpdateCoordinator):
         _LOGGER.debug(f"Coordinator's update time: "
                       f"{self.update_interval} seconds")
         try:
-            for control_id in self.ids_for_update:
-                await self.zont_ws_api.get_state(control_id)
-            for sys_command in self.sys_for_update:
-                await self.zont_ws_api.send_system_command(sys_command)
+            await self.request_states()
             _LOGGER.info(f'Finish polling the controller.')
             return self.data
         except ZontWsError:
