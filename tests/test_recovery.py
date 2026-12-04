@@ -53,7 +53,8 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.allowed = True
         self.connection = None
         self.sample = {"id": 1, "type": 1, "name": "Probe", "t": 20}
-        self.leak = {"id": 2, "type": 8, "stype": 10, "name": "Leak", "a": 1, "trig": 0}
+        self.leak = {"id": 2, "type": 8, "stype": 10, "name": "Leak",
+                     "a": 1, "trig": 0, "b": 30, "r": 40}
         self.hold_upgrade = None
         self.hold_leak = False
         app = web.Application()
