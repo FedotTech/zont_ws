@@ -11,7 +11,7 @@ from ..const import (
     WS_TIMEOUT_REQUEST, WS_CONNECT_TIMEOUT, HEARTBEAT, WS_KEY_USER, WS_KEY_AUTH, WS_KEY_IDS,
     WS_KEY_REQUEST_IDS, WS_KEY_ID, WS_KEY_REQUEST_STATE, WS_KEY_CMD,
     WS_KEY_SERVICE_CMD, WS_KEY_PASS, WS_KEY_FAILED, TIMEOUT_RECONNECT,
-    INIT_SYS_COMMANDS, WS_KEY_SERVICE_CMD_RESPONSE
+    INIT_SYS_COMMANDS, WS_KEY_SERVICE_CMD_RESPONSE, WS_KEY_TYPE, RESP_NO_DATA
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -171,56 +171,53 @@ class ZontWsApi:
             _LOGGER.debug(f'Host: {self._host}. ZONT WS => {payload}')
             await self._ws.send_json(payload)
 
-    async def get_init_data(self) -> dict:
-        data = {WS_KEY_SERVICE_CMD_RESPONSE: {},}
+    async def _read_init_message(self):
+        msg = await self._ws.receive()
+        if msg.type != aiohttp.WSMsgType.TEXT:
+            raise ZontInitError('Connection closed during discovery')
+        return msg.json()
 
-        await self.get_ids()
-        deadline = asyncio.get_running_loop().time() + 2
-        while asyncio.get_running_loop().time() < deadline:
+    async def get_init_data(self, required_services=()) -> dict:
+        async with asyncio.timeout(12):
+            await self.get_ids()
+            while True:
+                reply = await self._read_init_message()
+                if WS_KEY_IDS in reply:
+                    ids = reply[WS_KEY_IDS]
+                    break
+        if not ids:
+            raise ZontInitError('Controller returned an empty inventory')
+
+        services = {}
+        data = {WS_KEY_IDS: ids, WS_KEY_SERVICE_CMD_RESPONSE: services}
+        pending = set(ids)
+        pending_services = set(INIT_SYS_COMMANDS)
+        for _ in range(3):
+            for cmd in sorted(pending_services):
+                await self.send_system_command(cmd)
+            for obj_id in sorted(pending):
+                await self.get_state(obj_id)
             try:
-                msg = await self._ws.receive(timeout=1)
-            except asyncio.TimeoutError:
-                continue
-            if msg.type != aiohttp.WSMsgType.TEXT:
-                continue
-            control_data = msg.json()
-            _LOGGER.debug(f'ZONT WS <= {control_data}')
-            if WS_KEY_IDS in control_data:
-                _LOGGER.debug(f'Got ids for initialization.')
-                data.update(control_data)
-        if not data.get(WS_KEY_IDS):
-            _LOGGER.error(f'Host: {self._host}. Init failed.')
-            raise ZontInitError('Couldn`t get ids.')
-
-        for sys_command in INIT_SYS_COMMANDS:
-            await self.send_system_command(sys_command)
-        for control_id in data[WS_KEY_IDS]:
-            await self.get_state(control_id)
-
-        deadline = asyncio.get_running_loop().time() + 5
-
-        while asyncio.get_running_loop().time() < deadline:
-            try:
-                msg = await self._ws.receive(timeout=1)
-            except asyncio.TimeoutError:
-                continue
-            if msg.type != aiohttp.WSMsgType.TEXT:
-                continue
-            control_data = msg.json()
-            if WS_KEY_FAILED in control_data:
-                continue
-            if WS_KEY_ID in control_data:
-                data.update({control_data[WS_KEY_ID]: control_data})
-                _LOGGER.debug(f'Init data updated by '
-                              f'"{control_data[WS_KEY_ID]}: {control_data}"')
-            if WS_KEY_SERVICE_CMD_RESPONSE in control_data:
-                key, value = control_data[
-                    WS_KEY_SERVICE_CMD_RESPONSE].split(':', maxsplit=1)
-                data[WS_KEY_SERVICE_CMD_RESPONSE].update({key: value})
-            else:
-                data.update(control_data)
-                _LOGGER.debug(f'Init data updated by {control_data}')
-        return data
+                async with asyncio.timeout(8):
+                    while pending or pending_services:
+                        reply = await self._read_init_message()
+                        obj_id = reply.get(WS_KEY_ID)
+                        if obj_id in pending and (WS_KEY_TYPE in reply or WS_KEY_FAILED in reply):
+                            pending.remove(obj_id)
+                            if WS_KEY_TYPE in reply and WS_KEY_FAILED not in reply:
+                                data[obj_id] = reply
+                        if WS_KEY_SERVICE_CMD_RESPONSE in reply:
+                            cmd, sep, value = reply[WS_KEY_SERVICE_CMD_RESPONSE].partition(':')
+                            if sep:
+                                pending_services.discard(cmd)
+                                if value != RESP_NO_DATA:
+                                    services[cmd] = value
+            except TimeoutError:
+                pass
+            if not pending and pending_services.isdisjoint(required_services):
+                return data
+        raise ZontInitError(f'Incomplete inventory: {len(pending)} objects, '
+                            f'{len(pending_services.intersection(required_services))} services pending')
 
     async def get_ids(self, obj_type: int = 255):
         """Request list of object IDs."""
