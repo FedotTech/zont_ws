@@ -157,6 +157,9 @@ class ZontBinarySensor(ZontBinarySensorBase):
     def available(self) -> bool:
         """Return True if entity is available."""
         control_state = self._coord.data.get(self._control_id)
+        if (not super().available or self._control_id in self._coord.stale_ids
+                or not control_state or self._ws_key not in control_state):
+            return False
         is_available = control_state.get(WS_KEY_AVAILABLE)
         if is_available is not None:
             return bool(control_state.get(WS_KEY_AVAILABLE))

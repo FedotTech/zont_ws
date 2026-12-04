@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .exceptions import ZontAuthError, ZontWsError, ZontUrlError, ZontInitError
 from ..const import (
-    WS_TIMEOUT_REQUEST, HEARTBEAT, WS_KEY_USER, WS_KEY_AUTH, WS_KEY_IDS,
+    WS_TIMEOUT_REQUEST, WS_CONNECT_TIMEOUT, HEARTBEAT, WS_KEY_USER, WS_KEY_AUTH, WS_KEY_IDS,
     WS_KEY_REQUEST_IDS, WS_KEY_ID, WS_KEY_REQUEST_STATE, WS_KEY_CMD,
     WS_KEY_SERVICE_CMD, WS_KEY_PASS, WS_KEY_FAILED, TIMEOUT_RECONNECT,
     INIT_SYS_COMMANDS, WS_KEY_SERVICE_CMD_RESPONSE
@@ -55,13 +55,15 @@ class ZontWsApi:
         _LOGGER.debug(f'Connecting to ZONT WS: {self._host}')
 
         try:
-            self._ws = await self._session.ws_connect(
-                url= self.url,
-                ssl=False,
-                heartbeat=HEARTBEAT,
-                timeout=WS_TIMEOUT_REQUEST,
-            )
+            # aiohttp's WebSocket timeout only limits closing the socket.
+            phase = 'WebSocket upgrade'
+            async with asyncio.timeout(WS_CONNECT_TIMEOUT):
+                self._ws = await self._session.ws_connect(
+                    url=self.url, ssl=False, heartbeat=HEARTBEAT,
+                    timeout=aiohttp.ClientWSTimeout(ws_close=WS_TIMEOUT_REQUEST),
+                )
 
+            phase = 'authorization'
             await self._ws.send_json(
                 {
                     WS_KEY_USER: self._login,
@@ -91,6 +93,9 @@ class ZontWsApi:
             if err.status in (401, 403):
                 raise ZontAuthError('WebSocket authorization denied') from err
             raise ZontWsError(f'WebSocket handshake failed (HTTP {err.status})') from err
+        except TimeoutError as err:
+            await self.close()
+            raise ZontWsError(f'{phase} timed out for {self._host}') from err
         except (aiohttp.ClientConnectionError, OSError) as err:
             await self.close()
             raise ZontWsError(f'Cannot connect to {self._host}: {err}') from err
@@ -98,19 +103,21 @@ class ZontWsApi:
             await self.close()
             raise
 
-    async def start(self):
+    async def start(self, on_disconnect, request_states):
         if self._runner_task:
             return
-        self._runner_task = asyncio.create_task(self._run())
+        self._runner_task = asyncio.create_task(self._run(on_disconnect, request_states))
 
-    async def _run(self):
+    async def _run(self, on_disconnect, request_states):
         """Main reconnect loop."""
         i = 0
         while True:
             _LOGGER.info(f'Start _run. Loop - {i}')
             i += 1
             try:
-                await self.connect()
+                if not self.is_connected:
+                    await self.connect()
+                    await request_states()
                 await self._listen()
             except ZontAuthError:
                 self.auth_failed = True
@@ -118,6 +125,9 @@ class ZontWsApi:
             except Exception as err:
                 _LOGGER.warning(f'WS error: {err}')
             finally:
+                if self.is_connected:
+                    self.is_connected = False
+                    on_disconnect()
                 await self.close()
             _LOGGER.warning('Reconnecting in %s seconds...', TIMEOUT_RECONNECT)
             await asyncio.sleep(TIMEOUT_RECONNECT)
@@ -129,7 +139,7 @@ class ZontWsApi:
             if msg.type == aiohttp.WSMsgType.TEXT:
                 data = msg.json()
                 for cb in self._callbacks:
-                    self._hass.async_create_task(cb(data))
+                    await cb(data)
             else:
                 break
         _LOGGER.warning('WS listener stopped')
