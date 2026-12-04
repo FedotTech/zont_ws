@@ -13,6 +13,7 @@ from aiohttp import web
 from homeassistant import bootstrap, loader
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry
 from zeroconf import IPVersion
 
 
@@ -86,10 +87,14 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
             async for message in ws:
                 cmd = message.json()
                 if "req_ids" in cmd:
-                    await ws.send_json({"ids": [1, 2]})
+                    await ws.send_json({"ids": [1, 2, 3]})
+                elif "scmd" in cmd:
+                    await ws.send_json({"scmdres": cmd["scmd"].removesuffix("?") + ":!"})
                 elif "req_state" in cmd:
                     if cmd["id"] == 1:
                         await ws.send_json(self.sample)
+                    elif cmd["id"] == 3:
+                        await ws.send_json({"id": 3, "req_state": 0, "failed": 1})
                     elif not self.hold_leak:
                         await ws.send_json(self.leak)
         await ws.close()
@@ -147,6 +152,26 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
         )
         await wait_for(lambda: self.entry.state == ConfigEntryState.LOADED)
         self.assertEqual(self.entry.data["login"], "updated")
+        self.assertTrue(await self.hass.config_entries.async_unload(self.entry.entry_id))
+
+    async def test_partial_inventory_preserves_registry_and_retries(self):
+        await self.start_controller()
+        await self.hass.config_entries.async_add(self.entry)
+        self.assertEqual(self.entry.state, ConfigEntryState.LOADED)
+        registry = entity_registry.async_get(self.hass)
+        def ids():
+            return {r.entity_id: r.id for r in registry.entities.values()
+                    if r.config_entry_id == self.entry.entry_id}
+
+        before = ids()
+        self.assertTrue(any("leak" in entity for entity in before))
+        self.hold_leak = True
+        await self.hass.config_entries.async_reload(self.entry.entry_id)
+        self.assertEqual(self.entry.state, ConfigEntryState.SETUP_RETRY)
+        self.assertEqual(ids(), before)
+        self.hold_leak = False
+        await wait_for(lambda: self.entry.state == ConfigEntryState.LOADED)
+        self.assertEqual(ids(), before)
         self.assertTrue(await self.hass.config_entries.async_unload(self.entry.entry_id))
 
 

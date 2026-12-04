@@ -25,13 +25,15 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def remove_entity(hass: HomeAssistant, current_entries_id: list,
-                  config_entry: ConfigEntry):
+                  config_entry: ConfigEntry, advertised_ids):
     """Удаление неиспользуемых сущностей"""
     entity_registry = async_get(hass)
     remove_entities = []
     for entity_id, entity in entity_registry.entities.items():
         if entity.config_entry_id == config_entry.entry_id:
-            if entity.unique_id not in current_entries_id:
+            object_id = entity.unique_id.removeprefix(config_entry.entry_id).partition('-')[0]
+            if (entity.unique_id not in current_entries_id and object_id.isdecimal()
+                    and int(object_id) not in advertised_ids):
                 remove_entities.append(entity_id)
     for entity_id in remove_entities:
         entity_registry.async_remove(entity_id)
@@ -54,7 +56,18 @@ async def async_setup_entry(
     coordinator = ZontCoordinator(hass, zont_ws_api)
 
     try:
-        await coordinator.init_device()
+        service_types = {'gsm_level': ZontSysCommand.GSM_INFO,
+                         'wifi_level': ZontSysCommand.WIFI_INFO,
+                         'voltage_plc': ZontSysCommand.VOLTAGE,
+                         'LAN-info': ZontSysCommand.NETWORK_INFO,
+                         'server-info': ZontSysCommand.SERVER_INFO}
+        service_prefix = f'{entry_id}{WS_KEY_SERVICE_CMD_RESPONSE}-'
+        required_services = {
+            service_types[suffix] for entity in async_get(hass).entities.values()
+            if entity.config_entry_id == entry_id and entity.unique_id.startswith(service_prefix)
+            and (suffix := entity.unique_id[len(service_prefix):]) in service_types
+        }
+        await coordinator.init_device(required_services)
         await coordinator.async_config_entry_first_refresh()
     except BaseException:
         # A failed or cancelled setup must release the controller's WS slot.
@@ -72,7 +85,7 @@ async def async_setup_entry(
         config_entry, PLATFORMS
     )
     current_entries_id = hass.data[DOMAIN][CURRENT_ENTITY_IDS][entry_id]
-    remove_entity(hass, current_entries_id, config_entry)
+    remove_entity(hass, current_entries_id, config_entry, set(coordinator.data[WS_KEY_IDS]))
     _LOGGER.debug(f'The unique ID of the current device entities {name}:'
                   f' {current_entries_id}')
     _LOGGER.debug(f'Number of relevant entities: '
@@ -172,12 +185,12 @@ class ZontCoordinator(DataUpdateCoordinator):
                     return False
         return True
 
-    async def init_device(self):
+    async def init_device(self, required_services):
         _LOGGER.info(f'Controller is initializing... '
                       f'(name: {self.zont_ws_api.name})')
         try:
             await self.zont_ws_api.connect()
-            self.data = await self.zont_ws_api.get_init_data()
+            self.data = await self.zont_ws_api.get_init_data(required_services)
         except ZontAuthError as err:
             raise ConfigEntryAuthFailed("Controller rejected the credentials") from err
         except (ZontWsError, ClientConnectionError, OSError) as err:
