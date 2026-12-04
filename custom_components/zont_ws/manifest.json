@@ -1,11 +1,11 @@
 {
   "domain": "zont_ws",
   "name": "ZONT Local",
-  "documentation": "https://github.com/mihvs/zont_ws",
+  "documentation": "https://github.com/FedotTech/zont_ws",
   "codeowners": ["@mihvs"],
   "config_flow": true,
   "integration_type": "hub",
   "dependencies": ["http", "zeroconf"],
   "requirements": [],
-  "version": "v2026.4.1"
+  "version": "2026.4.1.post1"
 }
