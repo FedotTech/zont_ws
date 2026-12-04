@@ -22,7 +22,6 @@ class ZontConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             zont_ws: ZontWsApi | None = None
             try:
-                _LOGGER.debug(f'Filled in fields: {user_input}')
                 self.data = user_input
                 name = user_input.get('name', '')
                 url = user_input.get('url', '')
@@ -58,4 +57,32 @@ class ZontConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
             errors=errors
+        )
+
+    async def async_step_reauth(self, entry_data):
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None):
+        entry = self._get_reauth_entry()
+        errors = {}
+        if user_input is not None:
+            api = ZontWsApi(self.hass, entry.title, entry.data['url'],
+                            user_input['login'], user_input['password'])
+            try:
+                await api.connect()
+            except ZontAuthError:
+                errors['base'] = 'invalid_auth'
+            except ZontWsError:
+                errors['base'] = 'invalid_connect'
+            else:
+                return self.async_update_reload_and_abort(entry, data_updates=user_input)
+            finally:
+                await api.close()
+        return self.async_show_form(
+            step_id='reauth_confirm',
+            data_schema=vol.Schema({
+                vol.Required('login', default=entry.data['login']): str,
+                vol.Required('password'): str,
+            }),
+            errors=errors,
         )

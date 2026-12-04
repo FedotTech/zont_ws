@@ -1,0 +1,131 @@
+"""Run with python tests/test_recovery.py in a Home Assistant Core environment."""
+import asyncio
+import logging
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import MappingProxyType
+from unittest.mock import patch
+
+from aiohttp import web
+from homeassistant import bootstrap, loader
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.core import HomeAssistant
+from zeroconf import IPVersion
+
+
+async def wait_for(check, seconds=45):
+    async with asyncio.timeout(seconds):
+        while not check():
+            await asyncio.sleep(0.1)
+
+
+class RecoveryTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (config / "custom_components").symlink_to(
+            Path(__file__).resolve().parents[1] / "custom_components",
+            target_is_directory=True,
+        )
+        self.hass = HomeAssistant(str(config))
+        # The controller is addressed directly. A loopback-only test environment
+        # has no multicast interface for the manifest's zeroconf dependency.
+        self.enterContext(patch("homeassistant.components.zeroconf._async_get_zc_args",
+                                return_value={"interfaces": ["127.0.0.1"],
+                                              "ip_version": IPVersion.V4Only}))
+        self.enterContext(patch("homeassistant.components.zeroconf.async_setup",
+                                return_value=True))
+        sys.modules.pop("custom_components", None)
+        loader.async_setup(self.hass)
+        self.hass.config.skip_pip = True
+        self.assertIsNotNone(await bootstrap.async_from_config_dict(
+            {"homeassistant": {"time_zone": "UTC", "unit_system": "metric",
+                               "latitude": 0, "longitude": 0, "elevation": 0}},
+            self.hass,
+        ))
+        await self.hass.async_start()
+        self.addAsyncCleanup(self.hass.async_stop, force=True)
+        self.sock = self.enterContext(socket.socket())
+        self.sock.bind(("127.0.0.1", 0))
+        self.attempts = 0
+        self.allowed = True
+        self.connection = None
+        self.sample = {"id": 1, "type": 1, "name": "Probe", "t": 20}
+        app = web.Application()
+        app.router.add_get("/ws", self.controller)
+        self.server = web.AppRunner(app)
+        await self.server.setup()
+        self.addAsyncCleanup(self.server.cleanup)
+        self.entry = ConfigEntry(
+            version=1, minor_version=1, domain="zont_ws", title="Fixture",
+            source="user", unique_id=None, options={}, subentries_data=(),
+            discovery_keys=MappingProxyType({}),
+            data={"name": "Fixture", "url": f"http://127.0.0.1:{self.sock.getsockname()[1]}/ws",
+                  "login": "fixture", "password": "fixture"},
+        )
+
+    async def controller(self, request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        self.attempts += 1
+        await ws.send_json({"auth": 200 if self.allowed else 401})
+        if self.allowed:
+            self.connection = ws
+            async for message in ws:
+                cmd = message.json()
+                if "req_ids" in cmd:
+                    await ws.send_json({"ids": [1]})
+                elif "req_state" in cmd:
+                    await ws.send_json(self.sample)
+        await ws.close()
+        return ws
+
+    async def start_controller(self):
+        await web.SockSite(self.server, self.sock).start()
+
+    async def test_delayed_start_then_connection_loss(self):
+        await self.hass.config_entries.async_add(self.entry)
+        self.assertEqual(self.entry.state, ConfigEntryState.SETUP_RETRY)
+        await self.start_controller()
+        await wait_for(lambda: self.entry.state == ConfigEntryState.LOADED)
+        entities = self.hass.states.async_all("sensor")
+        probe, = [e for e in entities if "probe" in e.entity_id]
+        self.assertEqual(float(probe.state), 20)
+        await self.connection.close()
+        await wait_for(lambda: self.attempts == 2)
+        await self.connection.send_json({**self.sample, "t": 21})
+        await wait_for(lambda: self.hass.states.get(probe.entity_id).state in ("21", "21.0"))
+
+        # If credentials are revoked during a later reconnect, stop attempting logins.
+        self.allowed = False
+        await self.connection.close()
+        await wait_for(lambda: self.attempts == 3)
+        await asyncio.sleep(6)
+        self.assertEqual(self.attempts, 3)
+        self.assertTrue(await self.hass.config_entries.async_unload(self.entry.entry_id))
+
+    async def test_denied_at_start_and_reauthentication(self):
+        self.allowed = False
+        await self.start_controller()
+        await self.hass.config_entries.async_add(self.entry)
+        self.assertEqual(self.entry.state, ConfigEntryState.SETUP_ERROR)
+        await wait_for(lambda: self.hass.config_entries.flow.async_progress_by_handler("zont_ws"))
+        await asyncio.sleep(6)
+        self.assertEqual(self.attempts, 1)
+        flow, = self.hass.config_entries.flow.async_progress_by_handler("zont_ws")
+        self.assertEqual(flow["step_id"], "reauth_confirm")
+        self.allowed = True
+        await self.hass.config_entries.flow.async_configure(
+            flow["flow_id"], {"login": "updated", "password": "fixture"}
+        )
+        await wait_for(lambda: self.entry.state == ConfigEntryState.LOADED)
+        self.assertEqual(self.entry.data["login"], "updated")
+        self.assertTrue(await self.hass.config_entries.async_unload(self.entry.entry_id))
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.WARNING)
+    unittest.main(verbosity=2)

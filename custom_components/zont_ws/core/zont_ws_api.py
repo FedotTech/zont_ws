@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from contextlib import suppress
 
 import aiohttp
 
@@ -33,9 +34,8 @@ class ZontWsApi:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._lock = asyncio.Lock()
         self.is_connected = False
-        self._listener_task = None
         self._runner_task = None
-        self.is_reconnecting = False
+        self.auth_failed = False
         self._callbacks = []
 
     @staticmethod
@@ -76,18 +76,27 @@ class ZontWsApi:
 
             data = msg.json()
             _LOGGER.debug(f'message from host: {self._host} -> {data}')
-            if data.get(WS_KEY_AUTH) != 200:
+            if data.get(WS_KEY_AUTH) in (401, 403):
                 raise ZontAuthError(f'ZONT authentication failed! '
                                     f'Host: {self._host}')
+            if data.get(WS_KEY_AUTH) != 200:
+                raise ZontWsError(f'Unexpected authentication response from {self._host}')
 
             self.is_connected = True
             _LOGGER.debug(f'ZONT WS connected and authorized. '
                           f'Host: {self._host}')
 
-        except Exception as err:
+        except aiohttp.WSServerHandshakeError as err:
             await self.close()
-            raise ZontWsError(f'WS connect failed: {err}. '
-                              f'Host: {self._host}') from err
+            if err.status in (401, 403):
+                raise ZontAuthError('WebSocket authorization denied') from err
+            raise ZontWsError(f'WebSocket handshake failed (HTTP {err.status})') from err
+        except (aiohttp.ClientConnectionError, OSError) as err:
+            await self.close()
+            raise ZontWsError(f'Cannot connect to {self._host}: {err}') from err
+        except Exception:
+            await self.close()
+            raise
 
     async def start(self):
         if self._runner_task:
@@ -103,16 +112,15 @@ class ZontWsApi:
             try:
                 await self.connect()
                 await self._listen()
+            except ZontAuthError:
+                self.auth_failed = True
+                break
             except Exception as err:
                 _LOGGER.warning(f'WS error: {err}')
-            self.is_connected = False
-            if not self.is_reconnecting:
-                _LOGGER.warning(
-                    f'Reconnecting in {TIMEOUT_RECONNECT} seconds...'
-                )
-                await asyncio.sleep(TIMEOUT_RECONNECT)
-            else:
-                break
+            finally:
+                await self.close()
+            _LOGGER.warning('Reconnecting in %s seconds...', TIMEOUT_RECONNECT)
+            await asyncio.sleep(TIMEOUT_RECONNECT)
         _LOGGER.info(f'Finish _run')
 
     async def _listen(self):
@@ -129,9 +137,15 @@ class ZontWsApi:
     def add_listener(self, callback):
         self._callbacks.append(callback)
 
+    async def stop(self):
+        if self._runner_task:
+            self._runner_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._runner_task
+            self._runner_task = None
+        await self.close()
+
     async def close(self):
-        if self._listener_task:
-            self._listener_task.cancel()
         if self._ws:
             _LOGGER.debug(f'Closing ZONT WS. Host: {self._host}')
             await self._ws.close()

@@ -2,7 +2,9 @@ import random
 import logging
 from datetime import timedelta
 
+from aiohttp import ClientConnectionError
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_registry import async_get
@@ -15,7 +17,7 @@ from .const import (
     WS_KEY_SERVICE_CMD_RESPONSE, WS_KEY_ID, WS_KEY_CMD_RESPONSE, WS_KEY_IDS,
     ZontSysCommand, RESP_NO_DATA, TIME_UPDATE_DISCONNECT,
 )
-from .core.exceptions import ZontInitError, ZontWsError
+from .core.exceptions import ZontAuthError, ZontWsError
 from .core.zont_data import ZontDeviceInfo
 from .core.zont_ws_api import ZontWsApi
 
@@ -51,11 +53,14 @@ async def async_setup_entry(
 
     coordinator = ZontCoordinator(hass, zont_ws_api)
 
-    await coordinator.init_device()
-    await coordinator.async_config_entry_first_refresh()
-    coordinator.zont_ws_api.is_reconnecting = False
-
-    _LOGGER.debug(f'config entry data: {config_entry.data}')
+    try:
+        await coordinator.init_device()
+        await coordinator.async_config_entry_first_refresh()
+    except BaseException:
+        # A failed or cancelled setup must release the controller's WS slot.
+        await zont_ws_api.close()
+        raise
+    await zont_ws_api.start()
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN].setdefault(ENTRIES, {})
@@ -86,8 +91,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     _LOGGER.info(f'Unloading the zont_ws integration: {entry_id}')
     try:
         coordinator: ZontCoordinator = hass.data[DOMAIN][ENTRIES][entry_id]
-        coordinator.zont_ws_api.is_reconnecting = True
-        await coordinator.zont_ws_api.close()
+        await coordinator.zont_ws_api.stop()
         unload_ok = await hass.config_entries.async_unload_platforms(
             entry, PLATFORMS
         )
@@ -172,19 +176,18 @@ class ZontCoordinator(DataUpdateCoordinator):
         try:
             await self.zont_ws_api.connect()
             self.data = await self.zont_ws_api.get_init_data()
-            self.zont_ws_api.add_listener(self._on_ws_message)
-            await self.zont_ws_api.start()
-            _LOGGER.debug(f'Initialized data: {self.data}')
-            _LOGGER.info(f'Controller initialized successfully. '
-                          f'(name: {self.zont_ws_api.name})')
-        except Exception as err:
-            _LOGGER.error(f'Initializing failed.'
-                          f'(name: {self.zont_ws_api.name}). error: {err}')
-            raise ZontInitError
+        except ZontAuthError as err:
+            raise ConfigEntryAuthFailed("Controller rejected the credentials") from err
+        except (ZontWsError, ClientConnectionError, OSError) as err:
+            raise ConfigEntryNotReady(f"Cannot initialize ZONT: {err}") from err
+        self.zont_ws_api.add_listener(self._on_ws_message)
+        _LOGGER.info('Controller initialized successfully (name: %s)', self.zont_ws_api.name)
 
     async def _async_update_data(self):
         """Fetch the latest data from the source."""
         _LOGGER.info(f'Start polling the controller.')
+        if self.zont_ws_api.auth_failed:
+            raise ConfigEntryAuthFailed("Controller rejected the credentials")
         if not self.zont_ws_api.is_connected:
             self.update_interval = timedelta(seconds=TIME_UPDATE_DISCONNECT)
             raise UpdateFailed(f'Connection to the controller is lost '
