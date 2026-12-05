@@ -58,6 +58,8 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
                      "a": 1, "trig": 0, "b": 30, "r": 40}
         self.hold_upgrade = None
         self.hold_leak = False
+        self.relay = {"id": 4, "type": 14, "name": "Boiler relay", "s": 0}
+        self.hold_relay = False
         app = web.Application()
         app.router.add_get("/ws", self.controller)
         self.server = web.AppRunner(app)
@@ -87,7 +89,7 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
             async for message in ws:
                 cmd = message.json()
                 if "req_ids" in cmd:
-                    await ws.send_json({"ids": [1, 2, 3]})
+                    await ws.send_json({"ids": [1, 2, 3, 4]})
                 elif "scmd" in cmd:
                     await ws.send_json({"scmdres": cmd["scmd"].removesuffix("?") + ":!"})
                 elif "req_state" in cmd:
@@ -95,6 +97,9 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
                         await ws.send_json(self.sample)
                     elif cmd["id"] == 3:
                         await ws.send_json({"id": 3, "req_state": 0, "failed": 1})
+                    elif cmd["id"] == 4:
+                        if not self.hold_relay:
+                            await ws.send_json(self.relay)
                     elif not self.hold_leak:
                         await ws.send_json(self.leak)
         await ws.close()
@@ -116,14 +121,30 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
         leak, = [e.entity_id for e in self.hass.states.async_all("binary_sensor")
                  if "leak" in e.entity_id]
         self.assertEqual(self.hass.states.get(leak).state, "off")
+        relay, = [e.entity_id for e in self.hass.states.async_all("binary_sensor")
+                  if "boiler_relay" in e.entity_id]
+        self.assertEqual(self.hass.states.get(relay).state, "off")
+        self.assertFalse(any("boiler_relay" in e.entity_id
+                             for e in self.hass.states.async_all("switch")))
+        for value, expected in ((1, "on"), (None, "unavailable"), (0, "off")):
+            self.relay["s"] = value
+            await self.connection.send_json(self.relay)
+            await wait_for(lambda: self.hass.states.get(relay).state == expected)
+        self.hold_relay = True
         # TCP accepts but one HTTP Upgrade never responds.
         stalled = self.hold_upgrade = asyncio.Event()
         self.addCleanup(stalled.set)
         await self.connection.close()
         await wait_for(lambda: self.hass.states.get(leak).state == "unavailable", seconds=3)
+        self.assertEqual(self.hass.states.get(relay).state, "unavailable")
         await wait_for(lambda: self.attempts == 2)
         await wait_for(lambda: self.hass.states.get(probe.entity_id).state in ("21", "21.0"))
         self.assertEqual(self.hass.states.get(leak).state, "unavailable")
+        self.assertEqual(self.hass.states.get(relay).state, "unavailable")
+        self.hold_relay = False
+        self.relay["s"] = 1
+        await self.connection.send_json(self.relay)
+        await wait_for(lambda: self.hass.states.get(relay).state == "on")
         await self.connection.send_json({**self.leak, "trig": 1})
         await wait_for(lambda: self.hass.states.get(leak).state == "on")
         stalled.set()

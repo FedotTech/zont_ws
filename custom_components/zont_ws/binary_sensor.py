@@ -54,6 +54,12 @@ async def async_setup_entry(
 
         type_control = control_state.get(WS_KEY_TYPE)
         match type_control:
+            case ZontType.RELAY:
+                coordinator.ids_for_update.append(control_id)
+                binary_sensors.append(ZontRelayState(
+                    coordinator, control_state, f'{entry_id}{control_id}-relay',
+                    prefix=' (реле)')
+                )
             case ZontType.HEATING_CIRCUIT:
                 coordinator.ids_for_update.append(control_id)
                 unique_id = f'{entry_id}{control_id}-failure'
@@ -170,6 +176,18 @@ class ZontBinarySensor(ZontBinarySensorBase):
         if not self.hass:
             return f"<Binary sensor entity {self.name}>"
         return super().__repr__()
+
+
+class ZontRelayState(ZontBinarySensor):
+    """Report the controller output without exposing a switching service."""
+
+    _attr_icon = 'mdi:electric-switch'
+
+    @property
+    def available(self) -> bool:
+        if not super().available:
+            return False
+        return self._coord.data[self._control_id].get(WS_KEY_STATE) in (0, 1)
 
 
 class ZontBinarySensorFailure(ZontBinarySensor):
